@@ -18,10 +18,6 @@ use crate::util::{fmt_date, fmt_ts};
 pub const DEFAULT_BASE_PROMPT: &str =
     "You are a family-oriented AI assistant. Keep replies short and natural.";
 
-/// Token budget for the composed system prompt. Sections with priority < 95
-/// are dropped when the budget would be exceeded.
-pub(super) const SYSTEM_PROMPT_BUDGET: usize = 2000;
-
 /// How many recent daily summaries to load per user. Kept small so the
 /// system prompt stays within budget even for long-lived users.
 const RECENT_DAILY_LIMIT: usize = 5;
@@ -112,7 +108,9 @@ struct PromptSection {
 
 /// Compose the system prompt for one chat turn, respecting a token budget.
 /// Sections accumulated by priority desc; sections with priority < 95 drop
-/// out when budget would be exceeded.
+/// out when budget would be exceeded. Priority >= 95 is mandatory (base
+/// prompt, soul, speaker identity, clock, room/DM rules, [H] facts) and is
+/// kept even when it alone exceeds `budget_tokens`.
 pub(super) fn build_system_prompt(
     base: &str,
     soul: &SoulCard,
@@ -292,7 +290,8 @@ pub(super) fn build_system_prompt(
             s.push_str(&format!("- {}{}\n", f.content, scope));
         }
         sections.push(PromptSection {
-            priority: 90,
+            // 95 = mandatory: [H] facts survive any budget (allergies, etc.).
+            priority: 95,
             content: s,
         });
     }

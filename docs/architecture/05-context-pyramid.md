@@ -1,6 +1,6 @@
 # 05 · Context Pyramid — how the System Prompt is assembled
 
-The system prompt is rebuilt every turn. **Goal**: pack the most important info for Folkbot into a fixed token budget (default 2000). **Means**: give each section a priority, sort by priority, and drop the lower ones first.
+The system prompt is rebuilt every turn. **Goal**: pack the most important info for Folkbot into a fixed token budget (`[agent] system_prompt_budget_tokens`, default 2000). **Means**: give each section a priority, sort by priority, and drop the lower ones first.
 
 ## Three-tier memory pyramid (time dimension)
 
@@ -60,10 +60,10 @@ flowchart TB
     P96Y --> P95
     P96N --> P95["pri 95 · how to read the message timeline<br/>explains [time | source] speaker: content format"]:::hard
 
-    P95 --> P90{H facts?}
-    P90 -->|yes| P90Y["pri 90 · permanent facts [H]<br/>must not be forgotten"]:::soft
-    P90 -->|no| P75
-    P90Y --> P75
+    P95 --> PH{H facts?}
+    PH -->|yes| PHY["pri 95 · permanent facts [H]<br/>must not be forgotten (never budget-cut)"]:::hard
+    PH -->|no| P75
+    PHY --> P75
 
     P75{M facts?}
     P75 -->|yes| P75Y["pri 75 · mid-term facts [M]"]:::soft
@@ -86,7 +86,7 @@ flowchart TB
     P30Y --> Sort
 
     Sort[sort sections by priority DESC]
-    Sort --> Budget["accumulate · count tokens per section<br/>if pri >= 95 → must include<br/>else if used+cost <= 2000 → include<br/>else → drop"]
+    Sort --> Budget["accumulate · count tokens per section<br/>if pri >= 95 → must include<br/>else if used+cost <= budget → include<br/>else → drop"]
     Budget --> Final[concat by priority DESC → composed system prompt]
 ```
 
@@ -102,7 +102,7 @@ flowchart TB
 | 97 | current time | `now_ts()` | ✅ | — |
 | 96 | DM/Room context hint | `RoomCtx` or DM note | ✅ | — |
 | 95 | timeline format explanation | static | ✅ | — |
-| 90 | `[H]` facts | `facts WHERE imp='H'` | optional | rare |
+| 95 | `[H]` facts | `facts WHERE imp='H'` | ✅ | — |
 | 75 | `[M]` facts | `facts WHERE imp='M'` | optional | low |
 | 65 | recent daily summaries (≤5) | `summaries period='day'` | optional | low |
 | 50 | cross-user awareness | `users.last_summary` of others | optional | medium |
@@ -127,7 +127,7 @@ flowchart LR
     style R fill:#dcfce7,stroke:#166534
 ```
 
-**Result**: cost ceiling is predictable (per turn ≤ 2000 prompt tokens + ≤ 20 history msgs); it doesn't balloon with usage over time.
+**Result**: cost ceiling is predictable (per turn ≤ the configured budget, default 2000 prompt tokens, + ≤ 20 history msgs; mandatory sections can exceed it); it doesn't balloon with usage over time.
 
 ---
 

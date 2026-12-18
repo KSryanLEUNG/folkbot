@@ -160,6 +160,14 @@ impl LlmProvider for OpenAiCompatProvider {
 ///
 /// State machine: accumulate tool_call deltas by index. Whenever finish_reason
 /// arrives, flush the assembled tool_calls (if any) and the Done event.
+///
+/// An abnormal ending also yields `StreamChunk::Truncated` (before `Done`, or
+/// alone on a bare EOF): a finish_reason other than stop / tool_calls /
+/// function_call, a tool_calls finish_reason with no tool call in it,
+/// tool-call fragments followed by `[DONE]` without any
+/// finish_reason (those fragments are still dropped, as before), or a stream
+/// that closed without `[DONE]` or a finish_reason. A bare `[DONE]` after
+/// plain text stays a normal ending.
 fn parse_sse(
     bytes_stream: impl Stream<Item = reqwest::Result<bytes::Bytes>> + Unpin + Send + 'static,
 ) -> impl Stream<Item = Result<StreamChunk>> + Send {
@@ -197,7 +205,13 @@ fn parse_sse(
                     let data = data.trim();
                     if data == "[DONE]" {
                         if !sent_done {
+                            if !tool_calls_partial.is_empty() {
+                                yield StreamChunk::Truncated(
+                                    "tool call sent without a finish_reason".into(),
+                                );
+                            }
                             yield StreamChunk::Done;
+                            sent_done = true;
                         }
                         break 'outer;
                     }
@@ -230,7 +244,15 @@ fn parse_sse(
                     }
 
                     // On finish_reason, flush tool calls then Done
-                    if choice.finish_reason.is_some() {
+                    if let Some(reason) = choice.finish_reason.as_deref() {
+                        let tool_reason = matches!(reason, "tool_calls" | "function_call");
+                        if !tool_reason && reason != "stop" {
+                            yield StreamChunk::Truncated(format!("finish_reason={reason}"));
+                        } else if tool_reason && tool_calls_partial.is_empty() {
+                            yield StreamChunk::Truncated(format!(
+                                "finish_reason={reason} without a tool call"
+                            ));
+                        }
                         if !tool_calls_partial.is_empty() {
                             let calls: Vec<ToolCall> = std::mem::take(&mut tool_calls_partial)
                                 .into_iter()
@@ -244,6 +266,9 @@ fn parse_sse(
                     }
                 }
             }
+        }
+        if !sent_done {
+            yield StreamChunk::Truncated("stream ended without a finish marker".into());
         }
     }
 }
@@ -266,5 +291,116 @@ impl PartialToolCall {
                 arguments: self.arguments,
             },
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Run synthetic SSE text through `parse_sse` (split into odd-sized
+    /// packets to exercise buffering) and describe what came out.
+    async fn parse(sse: &str) -> Vec<String> {
+        let packets: Vec<reqwest::Result<bytes::Bytes>> = sse
+            .as_bytes()
+            .chunks(7)
+            .map(|c| Ok(bytes::Bytes::copy_from_slice(c)))
+            .collect();
+        parse_sse(futures_util::stream::iter(packets))
+            .map(|chunk| match chunk.unwrap() {
+                StreamChunk::Text(t) => format!("text:{t}"),
+                StreamChunk::ToolCalls(c) => format!("tools:{}", c.len()),
+                StreamChunk::Truncated(r) => format!("truncated:{r}"),
+                StreamChunk::Done => "done".into(),
+            })
+            .collect()
+            .await
+    }
+
+    fn event(value: serde_json::Value) -> String {
+        format!("data: {value}\n\n")
+    }
+
+    fn text(t: &str) -> String {
+        event(json!({"choices": [{"delta": {"content": t}}]}))
+    }
+
+    fn finish(reason: &str) -> String {
+        event(json!({"choices": [{"delta": {}, "finish_reason": reason}]}))
+    }
+
+    fn tool_fragment() -> String {
+        event(json!({"choices": [{"delta": {"tool_calls": [
+            {"index": 0, "id": "t1", "type": "function", "function": {"name": "work", "arguments": "{}"}}
+        ]}}]}))
+    }
+
+    const DONE: &str = "data: [DONE]\n\n";
+
+    #[tokio::test]
+    async fn normal_endings_are_not_truncated() {
+        assert_eq!(parse(&(text("hi") + DONE)).await, ["text:hi", "done"]);
+        assert_eq!(
+            parse(&(text("hi") + &finish("stop") + DONE)).await,
+            ["text:hi", "done"]
+        );
+        // finish_reason without a trailing [DONE] is still a complete reply.
+        assert_eq!(
+            parse(&(text("hi") + &finish("stop"))).await,
+            ["text:hi", "done"]
+        );
+        assert_eq!(
+            parse(&(tool_fragment() + &finish("tool_calls") + DONE)).await,
+            ["tools:1", "done"]
+        );
+    }
+
+    #[tokio::test]
+    async fn abnormal_finish_reasons_are_reported_before_done() {
+        for reason in ["length", "content_filter"] {
+            assert_eq!(
+                parse(&(text("partial") + &finish(reason) + DONE)).await,
+                [
+                    "text:partial".to_string(),
+                    format!("truncated:finish_reason={reason}"),
+                    "done".into()
+                ]
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn tool_calls_finish_without_any_tool_call_is_reported() {
+        assert_eq!(
+            parse(&(text("partial") + &finish("tool_calls") + DONE)).await,
+            [
+                "text:partial",
+                "truncated:finish_reason=tool_calls without a tool call",
+                "done"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn tool_fragments_without_finish_reason_are_reported_not_dispatched() {
+        assert_eq!(
+            parse(&(text("partial") + &tool_fragment() + DONE)).await,
+            [
+                "text:partial",
+                "truncated:tool call sent without a finish_reason",
+                "done"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn eof_without_any_finish_marker_is_reported() {
+        assert_eq!(
+            parse(&text("partial")).await,
+            [
+                "text:partial",
+                "truncated:stream ended without a finish marker"
+            ]
+        );
     }
 }

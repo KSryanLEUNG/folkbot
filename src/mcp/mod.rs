@@ -35,6 +35,40 @@ pub struct McpServerConfig {
     pub args: Vec<String>,
     #[serde(default)]
     pub env: HashMap<String, String>,
+    /// Register ONLY these tools. Empty (the default) registers everything
+    /// the server offers. Names are the server's own, without the
+    /// `<server>_` prefix that `exposed_name` adds.
+    ///
+    /// Every registered tool's JSON schema is re-sent on every LLM request,
+    /// so an unused tool is a permanent per-request token cost. Few servers
+    /// can filter themselves, so folkbot filters at registration time.
+    #[serde(default)]
+    pub enabled_tools: Vec<String>,
+    /// Never register these. Applied after `enabled_tools`, so a name in
+    /// both lists is excluded.
+    #[serde(default)]
+    pub disabled_tools: Vec<String>,
+}
+
+impl McpServerConfig {
+    /// Whether a server-native tool name survives the config's filters.
+    pub fn allows(&self, tool: &str) -> bool {
+        if !self.enabled_tools.is_empty() && !self.enabled_tools.iter().any(|t| t == tool) {
+            return false;
+        }
+        !self.disabled_tools.iter().any(|t| t == tool)
+    }
+
+    /// Names listed in `enabled_tools` that the server never offered —
+    /// almost always a typo, and silently registering nothing would look
+    /// exactly like the server being broken.
+    pub fn unknown_enabled<'a>(&'a self, offered: &[String]) -> Vec<&'a str> {
+        self.enabled_tools
+            .iter()
+            .filter(|want| !offered.iter().any(|got| got == *want))
+            .map(String::as_str)
+            .collect()
+    }
 }
 
 pub struct McpClient {
@@ -251,5 +285,69 @@ impl Tool for McpTool {
 
     async fn invoke(&self, args: Value, _ctx: &ToolContext) -> Result<Value> {
         self.client.call_tool(&self.inner_name, args).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cfg(enabled: &[&str], disabled: &[&str]) -> McpServerConfig {
+        McpServerConfig {
+            name: "srv".into(),
+            command: "unused".into(),
+            args: vec![],
+            env: Default::default(),
+            enabled_tools: enabled.iter().map(|s| s.to_string()).collect(),
+            disabled_tools: disabled.iter().map(|s| s.to_string()).collect(),
+        }
+    }
+
+    #[test]
+    fn empty_filters_allow_everything() {
+        let c = cfg(&[], &[]);
+        assert!(c.allows("read_file"));
+        assert!(c.allows("anything"));
+    }
+
+    #[test]
+    fn enabled_tools_is_an_allowlist() {
+        let c = cfg(&["read_file", "list_directory"], &[]);
+        assert!(c.allows("read_file"));
+        assert!(c.allows("list_directory"));
+        assert!(!c.allows("write_file"));
+    }
+
+    #[test]
+    fn disabled_tools_is_a_denylist_and_wins_over_enabled() {
+        let c = cfg(&[], &["write_file"]);
+        assert!(!c.allows("write_file"));
+        assert!(c.allows("read_file"));
+        let both = cfg(&["read_file", "write_file"], &["write_file"]);
+        assert!(both.allows("read_file"));
+        assert!(!both.allows("write_file"));
+    }
+
+    #[test]
+    fn unknown_enabled_reports_typos_only() {
+        let offered = vec!["read_file".to_string(), "write_file".to_string()];
+        assert!(cfg(&[], &[]).unknown_enabled(&offered).is_empty());
+        assert_eq!(
+            cfg(&["read_file", "raed_file"], &[]).unknown_enabled(&offered),
+            vec!["raed_file"]
+        );
+    }
+
+    #[test]
+    fn filters_deserialize_with_backward_compatible_defaults() {
+        let old: McpServerConfig =
+            toml::from_str("name = \"fs\"\ncommand = \"npx\"\nargs = [\"x\"]").unwrap();
+        assert!(old.enabled_tools.is_empty() && old.disabled_tools.is_empty());
+        let new: McpServerConfig = toml::from_str(
+            "name = \"fs\"\ncommand = \"npx\"\nenabled_tools = [\"read_file\"]\ndisabled_tools = [\"write_file\"]",
+        )
+        .unwrap();
+        assert_eq!(new.enabled_tools, vec!["read_file"]);
+        assert_eq!(new.disabled_tools, vec!["write_file"]);
     }
 }

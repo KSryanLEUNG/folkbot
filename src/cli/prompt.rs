@@ -35,6 +35,8 @@ pub(crate) async fn run(
         base_prompt: Arc::new(tokio::sync::RwLock::new(base_prompt)),
         outbound: Arc::new(std::collections::HashMap::new()),
         audio_creds: None,
+        tool_loop: cfg.agent.tool_loop.clone(),
+        system_prompt_budget_tokens: cfg.agent.system_prompt_budget_tokens,
     };
 
     let user_id = match user {

@@ -55,6 +55,21 @@ imitate. Just talk normally. Do not prepend `[time | DM/group] Folkbot:` or
 similar headers to your own replies.
 """
 
+# Soft token budget for the composed system prompt (identity, soul card,
+# facts, summaries). Lower-priority memory is dropped first when it would be
+# exceeded; the base prompt, who you're talking to and [H] facts are always
+# kept. Raise it for large-context models. Must be > 0.
+# system_prompt_budget_tokens = 2000
+
+# Per-turn tool limits. A "round" is one model reply that asks for tools; a
+# round can batch several "calls". When a limit is hit, Folkbot asks the
+# model once more WITHOUT tools to summarize honestly (no tool runs during
+# that wrap-up; if it's cut short you get a short per-tool receipt instead).
+# [agent.tool_loop]
+# max_rounds = 6               # 1–64
+# max_calls = 24               # 1–256
+# max_identical_failures = 2   # 1–8: stop retrying the same failing call
+
 [channels.telegram]
 bot_token_env = "TELEGRAM_BOT_TOKEN"
 # Allowlist of numeric Telegram user IDs that may talk to the bot. Anyone else
@@ -82,3 +97,9 @@ args = ["mcp-server-fetch"]
 name = "fs"
 command = "npx"
 args = ["-y", "@modelcontextprotocol/server-filesystem", "./workspace"]
+# Optional: register only some of a server's tools (names without the "fs_"
+# prefix). Every registered tool's schema is sent on every request, so
+# trimming unused ones saves tokens. Empty lists = register everything.
+# disabled_tools wins over enabled_tools; unknown enabled names are warned.
+# enabled_tools = ["read_file", "list_directory", "write_file"]
+# disabled_tools = ["move_file"]

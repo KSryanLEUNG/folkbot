@@ -186,8 +186,25 @@ sequenceDiagram
     Child-->>R: stdout line {id:2, result:{tools:[...]}}
     R-->>C: descriptors
 
-    Note over App: foreach descriptor → wrap McpTool → registry.register
+    Note over App: foreach descriptor that passes enabled_tools / disabled_tools → wrap McpTool → registry.register
 ```
+
+### Limiting which MCP tools are registered
+
+Every registered tool's JSON schema is sent with every LLM request, so unused tools cost tokens on every turn. Each `[[mcp.servers]]` entry can narrow what gets registered, using the server's own tool names (without the `<server>_` prefix):
+
+```toml
+[[mcp.servers]]
+name = "fs"
+command = "npx"
+args = ["-y", "@modelcontextprotocol/server-filesystem", "./workspace"]
+enabled_tools = ["read_file", "list_directory", "write_file"]  # allowlist; empty = all
+disabled_tools = ["write_file"]                                 # denylist; wins over enabled_tools
+```
+
+- Both lists empty (the default): every tool the server offers is registered, exactly as before.
+- A name in `enabled_tools` that the server doesn't offer prints a startup warning listing what it does offer (it's almost always a typo).
+- The startup summary shows `fs(2/9)` when filters dropped tools, `fs(9)` when nothing was filtered.
 
 If `initialize` doesn't respond within 30 seconds it times out (`McpClient::request`); startup fails, prints an error, but doesn't kill the whole process.
 
@@ -206,7 +223,12 @@ flowchart TB
     Assemble --> Push[push assistant_with_calls into history]
     Push --> ForEach{foreach call · sequential}
 
-    ForEach --> ParseArgs[serde_json::from_str call.function.arguments<br/>→ Value · on failure → empty Object]
+    ForEach --> Gate{"seen call ID? · over max_calls?<br/>identical failure streak? · args not a JSON object?"}
+    Gate -->|same ID + same args| Reuse[reuse earlier result · that call ID is not run again]
+    Gate -->|refused| Skip0["result = {error, not_executed: true}"]
+    Gate -->|ok| ParseArgs[parsed JSON object arguments]
+    Reuse --> EmitResult
+    Skip0 --> EmitResult
     ParseArgs --> EmitStart[on_event TurnEvent::ToolStart]
     EmitStart --> BuildCtx["ToolContext{pool, principal, user_id, outbound}"]
     BuildCtx --> Invoke[registry.invoke name args ctx]
@@ -221,7 +243,7 @@ flowchart TB
 
     Result --> EmitResult[on_event TurnEvent::ToolResult]
     EmitResult --> PushTool[push Message::tool call.id json]
-    PushTool --> CheckDirty{call.name in<br/>state-mutating list?}:::state
+    PushTool --> CheckDirty{executed and call.name in<br/>state-mutating list?}:::state
     CheckDirty -->|yes · user_identify/soul_patch/<br/>fact_remember/fact_forget| Mark[state_dirty = true]
     CheckDirty -->|no| Continue1[continue]
 
@@ -234,9 +256,13 @@ flowchart TB
     ReloadChk -->|yes| Reload[TurnState::load again]
     ReloadChk -->|no| Skip[skip reload]
 
-    Reload --> NextIter[continue agent for_loop · iter+1]
-    Skip --> NextIter
+    Reload --> StopChk{stop reason set<br/>or max_calls reached?}
+    Skip --> StopChk
+    StopChk -->|no| NextIter[continue agent loop · iter+1<br/>up to max_rounds]
+    StopChk -->|yes| WrapUp[one tools-free wrap-up request<br/>→ receipt if it fails or is cut short]
 ```
+
+Per-turn limits come from `[agent.tool_loop]` (defaults `max_rounds = 6`, `max_calls = 24`, `max_identical_failures = 2`). See [02 · Turn lifecycle](02-turn-lifecycle.md) for the wrap-up behaviour.
 
 ---
 
@@ -277,7 +303,7 @@ flowchart TB
 
     note1[every tool error is logged<br/>tracing::warn in telegram handler]
     note2[Built-in failure = bail! with reason<br/>MCP failure = JSON-RPC error / timeout]
-    note3[no retry / circuit breaker<br/>·next milestone·]
+    note3[no automatic retry · the same tool + same args<br/>failing max_identical_failures times in a row<br/>is not attempted again this turn]
 ```
 
 ---

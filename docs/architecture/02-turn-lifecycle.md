@@ -42,8 +42,8 @@ sequenceDiagram
         AC->>DB: persist user msg (if identified)<br/>else defer until user_identify fires
         AC->>TS: TurnState::load<br/>(soul, all_users, facts, summaries,<br/>room_ctx, broadcast_targets, tool_schemas)
 
-        loop ≤ MAX_TOOL_ITERS (=6)
-            AC->>AC: build_system_prompt<br/>(priority sort + 2000-token cap)
+        loop ≤ agent.tool_loop.max_rounds (default 6)
+            AC->>AC: build_system_prompt<br/>(priority sort + system_prompt_budget_tokens,<br/>default 2000)
             AC->>LLM: stream(wire_messages, tool_schemas)
 
             par streaming text
@@ -84,9 +84,11 @@ sequenceDiagram
             end
         end
 
-        opt loop exhausted
-            AC-->>Ed: emit "(stuck in tool loop...)"
-            AC->>DB: persist exhaust note
+        opt tool budget used up / repeated identical failure
+            AC->>LLM: one wrap-up request with NO tools<br/>(same transcript + tool results)
+            LLM-->>AC: honest summary, accepted only if it finished<br/>normally (else per-tool receipt)
+            AC-->>Ed: emit wrap-up
+            AC->>DB: persist reply
         end
 
         AC-->>TG: final_text
@@ -134,9 +136,9 @@ stateDiagram-v2
     StateDirty --> StateLoaded: TurnState.load again
 
     note right of WithTools
-        Looped up to MAX_TOOL_ITERS=6.
-        Hard ceiling: surface
-        "stuck in tool loop"
+        Looped up to agent.tool_loop.max_rounds
+        (default 6) / max_calls (default 24).
+        Then one tools-free wrap-up
         and persist as a real msg.
     end note
 ```
@@ -183,5 +185,5 @@ flowchart LR
 - **placeholder + edit** instead of "assemble whole reply then send": looks smooth in UX and avoids hand-managing Telegram chunk-by-message — one message_id suffices, only the overflow case sends extra.
 - **mpsc + editor task**: `run_turn` uses a sync sink (`&mut FnMut`), but Telegram I/O is async. The channel decouples the two ends.
 - **`add_member` fires at the start of a turn**: rooms have "first-speak join" semantics — if you never typed, you're not a member (a privacy feature).
-- **MAX_TOOL_ITERS = 6**: empirical. Most turns have 0 or 1 tool calls; occasionally user_identify→fact_remember→reply uses 3. 6 accommodates multi-step fetch + processing without infinite loops.
+- **`[agent.tool_loop]` budget** (defaults `max_rounds = 6`, `max_calls = 24`, `max_identical_failures = 2`): most turns have 0 or 1 tool calls; occasionally user_identify→fact_remember→reply uses 3. Near the limit the system prompt tells the model how much budget is left. Calls over `max_calls`, a repeat of an operation that already failed identically `max_identical_failures` times, malformed (non-object) arguments, and a reused call ID with different arguments are answered with `not_executed: true` instead of running. A reused call ID with the *same* arguments returns the earlier result instead of running the tool again (a new call ID is a new request and counts against the limits). When tools stop, the model gets exactly one more request with no tools to summarize what was confirmed, what failed and what is unfinished. That reply is buffered and only accepted if it finished normally; if the request fails, tries to call a tool, ends with `length` / `content_filter`, sends tool fragments without a finish reason, or the stream closes without a finish marker, Folkbot shows and persists a per-tool receipt instead of a half-finished sentence. No tool runs during the wrap-up.
 - **state_dirty flag**: turns the 4-query `TurnState::load` from "run every iter" into "only run after a state-mutating tool", saving 75% of queries in multi-round scenarios like send_message / fetch / cross_user_transcript.

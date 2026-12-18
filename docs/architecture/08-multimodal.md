@@ -124,7 +124,7 @@ sequenceDiagram
 | Image data URL overhead | ~+33% from base64 | unavoidable |
 
 **Token cost note**: an image counts as ~85–765 tokens depending on
-provider + resolution. The 2000-token system-prompt budget is unaffected
+provider + resolution. The system-prompt budget (`system_prompt_budget_tokens`, default 2000) is unaffected
 (images live in user-message content, not system prompt), but the wire
 request total can balloon. Caller-side throttling is the user's
 responsibility right now (no per-turn image cap).

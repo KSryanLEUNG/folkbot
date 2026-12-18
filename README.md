@@ -64,7 +64,7 @@ That's the whole pitch. Memory that persists. Identity that grows. Context that'
 
 - **Role-based access** — `owner` / `vice_owner` / `regular`. Gates who can change Folkbot's identity, read cross-user transcripts, send proactive messages.
 
-- **Plug-in tools via MCP** — any [Model Context Protocol](https://modelcontextprotocol.io) server slots in (filesystem, web fetch, build your own).
+- **Plug-in tools via MCP** — any [Model Context Protocol](https://modelcontextprotocol.io) server slots in (filesystem, web fetch, build your own); register only the tools you need per server. Tool use is bounded per turn (configurable rounds, calls and retry limits), and when a limit is hit Folkbot still gives an honest summary instead of a dead end.
 
 - **Provider-agnostic** — any OpenAI-compatible endpoint (OpenAI, Together, Groq, OpenRouter, Poe, Ollama for local models, …). Swap models in one line of config.
 

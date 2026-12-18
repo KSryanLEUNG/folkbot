@@ -166,9 +166,17 @@ pub struct ToolSchema {
 pub enum StreamChunk {
     Text(String),
     ToolCalls(Vec<ToolCall>),
-    /// End-of-stream marker. The provider sends this once per turn (the
-    /// `finish_reason` it carries is currently informational only — we
-    /// branch on `tool_calls` presence in `agent.rs`, not on the reason).
+    /// The reply did not finish normally: the provider stopped for a reason
+    /// other than `stop` / `tool_calls` (e.g. `length`, `content_filter`),
+    /// said `tool_calls` without sending one, sent tool-call fragments but
+    /// no `finish_reason`, or the stream ended
+    /// with no finish marker at all. Emitted before `Done` (or instead of it
+    /// on a bare EOF). Ordinary turns just log it; the tools-free wrap-up in
+    /// `agent` treats it as a failed reply.
+    Truncated(String),
+    /// End-of-stream marker. The provider sends this once per turn. We
+    /// branch on `tool_calls` presence in `agent`, not on the reason;
+    /// abnormal reasons are reported separately via `Truncated`.
     Done,
 }
 
