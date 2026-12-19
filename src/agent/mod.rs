@@ -1305,7 +1305,30 @@ mod tests {
         let reason = json!({"choices": [{"delta": {}, "finish_reason": ending}]});
         let unwanted = json!({"choices": [{"delta": {"tool_calls": [{"id": "t2", "index": 0, "type": "function",
             "function": {"name": "work", "arguments": "{}"}}]}}]});
+        let legacy =
+            json!({"choices": [{"delta": {"function_call": {"name": "work", "arguments": "{}"}}}]});
+        let stop = json!({"choices": [{"delta": {}, "finish_reason": "stop"}]});
+        let error = json!({"message": "synthetic failure", "code": "stream_error"});
         let tail = match ending {
+            "legacy_without_reason" => format!("data: {legacy}\n\ndata: [DONE]\n\n"),
+            "legacy_stop" => format!("data: {legacy}\n\ndata: {stop}\n\ndata: [DONE]\n\n"),
+            "explicit_error" => format!(
+                "data: {}\n\ndata: [DONE]\n\n",
+                json!({"choices": [], "error": error})
+            ),
+            "error_stop" => format!(
+                "data: {}\n\ndata: [DONE]\n\n",
+                json!({"choices": [{"delta": {}, "finish_reason": "stop"}], "error": error})
+            ),
+            "null_fields" => format!(
+                "data: {}\n\ndata: [DONE]\n\n",
+                json!({"choices": [{"delta": {"function_call": null}, "finish_reason": "stop"}], "error": null})
+            ),
+            "empty_choices" => format!(
+                "data: {}\n\ndata: [DONE]\n\n",
+                json!({"choices": [], "usage": {"total_tokens": 3}})
+            ),
+            "stop_no_done" => format!("data: {stop}\n\n"),
             "eof" => String::new(),
             "sentinel" => "data: [DONE]\n\n".to_string(),
             "call_without_reason" => format!("data: {unwanted}\n\ndata: [DONE]\n\n"),
@@ -1398,8 +1421,15 @@ mod tests {
 
     #[tokio::test]
     async fn http_wrap_up_accepts_normal_endings() {
-        assert_eq!(http_wrap_up("stop").await, "A partial claim");
-        assert_eq!(http_wrap_up("sentinel").await, "A partial claim");
+        for ending in [
+            "stop",
+            "sentinel",
+            "stop_no_done",
+            "null_fields",
+            "empty_choices",
+        ] {
+            assert_eq!(http_wrap_up(ending).await, "A partial claim", "{ending}");
+        }
     }
 
     #[tokio::test]
@@ -1410,6 +1440,10 @@ mod tests {
             "content_filter",
             "call_without_reason",
             "tool_calls",
+            "legacy_without_reason",
+            "legacy_stop",
+            "explicit_error",
+            "error_stop",
         ] {
             let answer = http_wrap_up(ending).await;
             assert!(!answer.contains("A partial claim"), "{ending}: {answer}");

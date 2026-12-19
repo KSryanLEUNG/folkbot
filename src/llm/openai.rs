@@ -69,6 +69,11 @@ struct ChatRequest<'a> {
 #[derive(Deserialize, Debug)]
 struct StreamingChunk {
     choices: Vec<StreamChoice>,
+    /// Some providers report a mid-stream failure as a top-level `error`
+    /// object next to (possibly empty) `choices`. Only its presence matters;
+    /// the content is never kept or logged. `null` counts as absent.
+    #[serde(default)]
+    error: Option<serde::de::IgnoredAny>,
 }
 
 #[derive(Deserialize, Debug)]
@@ -84,6 +89,11 @@ struct StreamDelta {
     content: Option<String>,
     #[serde(default)]
     tool_calls: Vec<StreamToolCallDelta>,
+    /// Legacy (pre-`tool_calls`) function-call delta. Folkbot never
+    /// dispatches it; its presence only marks the reply as not a plain
+    /// answer. `null` counts as absent.
+    #[serde(default)]
+    function_call: Option<serde::de::IgnoredAny>,
 }
 
 #[derive(Deserialize, Debug)]
@@ -163,7 +173,8 @@ impl LlmProvider for OpenAiCompatProvider {
 ///
 /// An abnormal ending also yields `StreamChunk::Truncated` (before `Done`, or
 /// alone on a bare EOF): a finish_reason other than stop / tool_calls /
-/// function_call, a tool_calls finish_reason with no tool call in it,
+/// function_call, a tool_calls finish_reason with no tool call in it, a
+/// top-level `error` object, a legacy `delta.function_call` (never dispatched),
 /// tool-call fragments followed by `[DONE]` without any
 /// finish_reason (those fragments are still dropped, as before), or a stream
 /// that closed without `[DONE]` or a finish_reason. A bare `[DONE]` after
@@ -178,6 +189,7 @@ fn parse_sse(
         // index → partial tool call
         let mut tool_calls_partial: Vec<PartialToolCall> = Vec::new();
         let mut sent_done = false;
+        let mut legacy_call_reported = false;
 
         'outer: loop {
             let next = tokio::time::timeout(STREAM_IDLE_TIMEOUT, bytes_stream.next())
@@ -220,7 +232,14 @@ fn parse_sse(
                     }
                     let parsed: StreamingChunk = serde_json::from_str(data)
                         .with_context(|| format!("parse SSE chunk JSON: {}", data))?;
+                    if parsed.error.is_some() {
+                        yield StreamChunk::Truncated("provider reported an error in the stream".into());
+                    }
                     let Some(choice) = parsed.choices.into_iter().next() else { continue };
+                    if choice.delta.function_call.is_some() && !legacy_call_reported {
+                        legacy_call_reported = true;
+                        yield StreamChunk::Truncated("legacy function_call in the stream".into());
+                    }
 
                     // Accumulate tool_call deltas
                     for tcd in choice.delta.tool_calls {
@@ -390,6 +409,61 @@ mod tests {
                 "truncated:tool call sent without a finish_reason",
                 "done"
             ]
+        );
+    }
+
+    #[tokio::test]
+    async fn legacy_function_call_is_reported_once_and_never_dispatched() {
+        let legacy = event(
+            json!({"choices": [{"delta": {"function_call": {"name": "work", "arguments": "{}"}}}]}),
+        );
+        assert_eq!(
+            parse(&(text("partial") + &legacy + DONE)).await,
+            [
+                "text:partial",
+                "truncated:legacy function_call in the stream",
+                "done"
+            ]
+        );
+        assert_eq!(
+            parse(&(text("partial") + &legacy + &legacy + &finish("stop") + DONE)).await,
+            [
+                "text:partial",
+                "truncated:legacy function_call in the stream",
+                "done"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn top_level_error_is_reported_without_its_content() {
+        let error = json!({"message": "synthetic-secret-detail", "code": "stream_error"});
+        let empty = event(json!({"choices": [], "error": error}));
+        let with_stop =
+            event(json!({"choices": [{"delta": {}, "finish_reason": "stop"}], "error": error}));
+        for tail in [empty + DONE, with_stop + DONE] {
+            let out = parse(&(text("partial") + &tail)).await;
+            assert!(
+                out.contains(&"truncated:provider reported an error in the stream".to_string()),
+                "{out:?}"
+            );
+            assert!(out.iter().all(|c| !c.contains("synthetic-secret-detail")));
+        }
+    }
+
+    #[tokio::test]
+    async fn null_fields_and_usage_only_events_stay_normal() {
+        let nulls = event(
+            json!({"choices": [{"delta": {"function_call": null}, "finish_reason": "stop"}], "error": null}),
+        );
+        assert_eq!(
+            parse(&(text("hi") + &nulls + DONE)).await,
+            ["text:hi", "done"]
+        );
+        let usage = event(json!({"choices": [], "usage": {"total_tokens": 3}}));
+        assert_eq!(
+            parse(&(text("hi") + &usage + DONE)).await,
+            ["text:hi", "done"]
         );
     }
 
